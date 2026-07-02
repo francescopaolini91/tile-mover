@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+  <title>Tile Mover</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: #263238;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: system-ui, sans-serif;
+      overflow: hidden;
+    }
+    #game {
+      aspect-ratio: 656 / 608;            /* gioco + inventario (dx) + barra vita (basso) */
+      width: min(96vw, calc(96vh * 656 / 608), 656px);
+      height: auto;
+      touch-action: none; /* evita scroll/zoom su tap mobile */
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+</head>
+<body>
+  <div id="game"></div>
+  <script>
+    // ---------------------------------------------------------------------
+    // Costanti
+    // ---------------------------------------------------------------------
+    const TILE = 56;          // dimensione di una tile in pixel
+    const COLS = 10;
+    const ROWS = 10;
+    const MOVE_MS = 160;      // durata del passo del player su una tile
+
+    // --- nemico ---
+    const ENEMY_MOVE_MS = 400; // passo del nemico (~2,5x piu' lento del player)
+    const DETECT_DIST = 2;     // rileva il player se a distanza Manhattan <= 2
+    const LOSE_DIST = 4;       // oltre questa distanza puo' perdere il player
+    const LOSE_GRACE = 3;      // step consecutivi lontano prima di rinunciare
+    const ENEMY_START = { x: 9, y: 9 };
+    // pattuglia fissa: il nemico va e torna tra questi punti (sempre la stessa)
+    const PATROL = [{ x: 9, y: 9 }, { x: 9, y: 4 }];
+
+    // --- layout: area di gioco + barra inventario (dx) + barra vita (basso) ---
+    const PANEL_W = 96;             // larghezza barra inventario
+    const HUD_H = 48;               // altezza barra vita in basso
+    const PLAY_W = COLS * TILE;     // larghezza area di gioco (560)
+    const PLAY_H = ROWS * TILE;     // altezza area di gioco (560)
+    const GAME_W = PLAY_W + PANEL_W;
+    const GAME_H = PLAY_H + HUD_H;
+    const INV_MAX = 4;              // slot massimi dell'inventario
+    const MAX_HP = 15;             // punti vita
+
+    const COLOR = {
+      floor:   0xcfd8dc,
+      wall:    0x37474f,
+      line:    0xb0bec5,
+      player:  0x1976d2,
+      hover:   0xfff59d,
+      enemy:   0xe53935,  // rosso: in pattuglia
+      chasing: 0xff1744,  // rosso acceso: ti ha visto
+      tracking:0xfb8c00,  // arancione: sta seguendo la scia di sangue
+      panel:   0x1c262b,  // sfondo barra inventario
+      slot:    0x2e3c44,  // sfondo slot
+      slotEdge:0x455a64,  // bordo slot
+      hud:     0x16202a,  // sfondo barra vita
+      hpFull:  0x43a047,  // punto vita pieno
+      hpEmpty: 0x37474f,  // punto vita perso
+    };
+
+    // --- Oggetti del mondo posabili su una tile (modulari) ---
+    // lethal: uccide chi ci entra.
+    // neutralizedBy: tipi che, se presenti sulla stessa tile, ne annullano la letalita'.
+    // needsBelow: tipo che deve gia' essere sulla tile per poterci piazzare questo.
+    // removable: si puo' togliere. icon: emoji mostrata sulla tile.
+    const TILE_OBJECTS = {
+      trap:   { icon: '🪤', lethal: true,  neutralizedBy: [],         needsBelow: null,   removable: true },
+      hole:   { icon: '🕳️', lethal: true,  neutralizedBy: ['bridge'], needsBelow: null,   removable: true },
+      bridge: { icon: '🌉', lethal: false, neutralizedBy: [],         needsBelow: 'hole', removable: true },
+    };
+
+    // --- Strumenti dell'inventario (tutti monouso) ---
+    // effect: effetto immediato sul player. places: tipo di TILE_OBJECTS da
+    // piazzare su una tile adiacente. Per aggiungere un nuovo modo di risolvere
+    // un livello basta definire qui uno strumento (ed eventualmente un oggetto).
+    const TOOLS = {
+      knife:   { icon: '🔪', label: 'Coltello', effect: 'bleed' },
+      bandage: { icon: '🩹', label: 'Benda',    effect: 'unbleed' },
+      trap:    { icon: '🪤', label: 'Trappola', places: 'trap' },
+      shovel:  { icon: '🪏', label: 'Pala',     places: 'hole' },
+      bridge:  { icon: '🌉', label: 'Ponte',    places: 'bridge' },
+    };
+
+    // Loadout iniziale dell'inventario (riferimenti a TOOLS, null = slot vuoto).
+    // Cambia qui per equipaggiare strumenti diversi, es. per provare pala+ponte:
+    //   ['shovel', 'bridge', 'trap', 'bandage']
+    const LOADOUT = ['knife', 'bandage', 'trap', null];
+
+    // ---------------------------------------------------------------------
+    // Modello della mappa
+    // 0 = pavimento (calpestabile), 1 = muro (non calpestabile).
+    // I muri sono disposti a formare dei corridoi.
+    // grid[row][col] => grid[y][x]
+    // ---------------------------------------------------------------------
+    const grid = [
+      [0,0,0,0,0,0,0,0,0,0],
+      [0,1,1,1,0,1,1,1,1,0],
+      [0,1,0,0,0,0,0,0,1,0],
+      [0,1,0,1,1,1,1,0,1,0],
+      [0,0,0,1,0,0,1,0,0,0],
+      [0,1,1,1,0,1,1,1,1,0],
+      [0,1,0,0,0,0,0,0,1,0],
+      [0,1,0,1,1,1,1,0,1,0],
+      [0,0,0,0,0,0,1,0,0,0],
+      [0,0,0,1,1,0,0,0,1,0],
+    ];
+
+    function inBounds(x, y) {
+      return x >= 0 && x < COLS && y >= 0 && y < ROWS;
+    }
+    function isWalkable(x, y) {
+      return inBounds(x, y) && grid[y][x] === 0;
+    }
+
+    // ---------------------------------------------------------------------
+    // Pathfinding: A* con vicinato a 4 direzioni ed euristica Manhattan.
+    // Funzione pura: dipende solo da start, goal e dalla griglia.
+    // Ritorna un array di {x, y} da start (escluso) a goal (incluso),
+    // oppure null se il goal non e' raggiungibile.
+    // ---------------------------------------------------------------------
+    function findPath(start, goal) {
+      if (!isWalkable(goal.x, goal.y)) return null;
+      if (start.x === goal.x && start.y === goal.y) return [];
+
+      const key = (x, y) => y * COLS + x;
+      const heuristic = (x, y) => Math.abs(x - goal.x) + Math.abs(y - goal.y);
+
+      const open = [{ x: start.x, y: start.y, g: 0, f: heuristic(start.x, start.y) }];
+      const cameFrom = new Map();
+      const gScore = new Map([[key(start.x, start.y), 0]]);
+      const closed = new Set();
+
+      while (open.length > 0) {
+        // estrae il nodo con f minore (lista piccola: scansione lineare ok)
+        let bestIdx = 0;
+        for (let i = 1; i < open.length; i++) {
+          if (open[i].f < open[bestIdx].f) bestIdx = i;
+        }
+        const current = open.splice(bestIdx, 1)[0];
+        const cKey = key(current.x, current.y);
+
+        if (current.x === goal.x && current.y === goal.y) {
+          // ricostruisce il percorso
+          const path = [];
+          let k = cKey;
+          while (cameFrom.has(k)) {
+            const node = cameFrom.get(k);
+            path.unshift({ x: k % COLS, y: Math.floor(k / COLS) });
+            k = key(node.x, node.y);
+          }
+          return path;
+        }
+
+        closed.add(cKey);
+
+        const neighbors = [
+          { x: current.x + 1, y: current.y },
+          { x: current.x - 1, y: current.y },
+          { x: current.x, y: current.y + 1 },
+          { x: current.x, y: current.y - 1 },
+        ];
+
+        for (const n of neighbors) {
+          if (!isWalkable(n.x, n.y)) continue;
+          const nKey = key(n.x, n.y);
+          if (closed.has(nKey)) continue;
+
+          const tentativeG = current.g + 1;
+          if (tentativeG < (gScore.has(nKey) ? gScore.get(nKey) : Infinity)) {
+            cameFrom.set(nKey, { x: current.x, y: current.y });
+            gScore.set(nKey, tentativeG);
+            const f = tentativeG + heuristic(n.x, n.y);
+            const existing = open.find((o) => o.x === n.x && o.y === n.y);
+            if (existing) {
+              existing.g = tentativeG;
+              existing.f = f;
+            } else {
+              open.push({ x: n.x, y: n.y, g: tentativeG, f });
+            }
+          }
+        }
+      }
+      return null; // nessun percorso
+    }
+
+    function manhattan(a, b) {
+      return Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+    }
+
+    function bkey(t) { return t.x + ',' + t.y; } // chiave di una tile (per le macchie)
+
+    // ---------------------------------------------------------------------
+    // Scena principale
+    // ---------------------------------------------------------------------
+    class MainScene extends Phaser.Scene {
+      constructor() {
+        super('main');
+      }
+
+      create() {
+        // --- griglia statica ---
+        const g = this.add.graphics();
+        for (let y = 0; y < ROWS; y++) {
+          for (let x = 0; x < COLS; x++) {
+            g.fillStyle(grid[y][x] === 1 ? COLOR.wall : COLOR.floor, 1);
+            g.fillRect(x * TILE, y * TILE, TILE, TILE);
+            g.lineStyle(1, COLOR.line, 1);
+            g.strokeRect(x * TILE, y * TILE, TILE, TILE);
+          }
+        }
+
+        // --- evidenziatore della tile sotto il puntatore ---
+        this.hover = this.add.rectangle(0, 0, TILE, TILE, COLOR.hover, 0.4)
+          .setOrigin(0, 0)
+          .setVisible(false)
+          .setDepth(2);
+
+        // --- personaggio ---
+        this.gameOver = false;
+        this.player = { x: 0, y: 0 };           // tile di partenza (pavimento)
+        this.sprite = this.add.circle(
+          this.tileCenter(this.player.x),
+          this.tileCenter(this.player.y),
+          TILE * 0.35,
+          COLOR.player
+        ).setDepth(5);
+        this.activeTween = null;                // tween del passo del player in corso
+
+        // --- nemico ---
+        this.enemy = { x: ENEMY_START.x, y: ENEMY_START.y, mode: 'wander', loseCount: 0 };
+        this.enemyPaused = false;
+        this.enemyTween = null;
+        this.monstersAlive = 1;   // mostri del livello: uccisi tutti = vittoria
+
+        // percorso di pattuglia (calcolato una volta) + direzione e indice rapido
+        this.patrolPath = this.buildPatrolPath();
+        this.patrolDir = 1;
+        this.patrolKeyToIdx = new Map();
+        this.patrolPath.forEach((t, i) => this.patrolKeyToIdx.set(bkey(t), i));
+
+        // scia di sangue: ordine cronologico + indice piu' recente per tile
+        this.bloodOrder = [];
+        this.bloodIndex = new Map();
+        this.ignoreBlood = false;
+        this.enemyDead = false;
+
+        // oggetti del mondo posati: chiave-tile -> [{ type, sprite }]
+        this.tileObjects = new Map();
+        // modalita' attive (piazzamento di un tipo / rimozione) + evidenziatori
+        this.placing = null;     // tipo di oggetto in piazzamento, o null
+        this.removing = false;   // modalita' rimozione
+        this.modeSlot = -1;      // slot che ha avviato il piazzamento
+        this.modeHighlights = [];
+        this.enemySprite = this.add.circle(
+          this.tileCenter(this.enemy.x),
+          this.tileCenter(this.enemy.y),
+          TILE * 0.35,
+          COLOR.enemy
+        ).setDepth(5);
+        this.enemyTimer = this.time.addEvent({
+          delay: ENEMY_MOVE_MS,
+          loop: true,
+          callback: this.enemyStep,
+          callbackScope: this,
+        });
+
+        // --- inventario ---
+        this.buildInventory();
+
+        // --- barra della vita ---
+        this.buildHealthBar();
+
+        // --- input ---
+        this.input.on('pointermove', (p) => {
+          if (this.gameOver) return;
+          const t = this.pointerToTile(p);
+          if (t && isWalkable(t.x, t.y)) {
+            this.hover.setPosition(t.x * TILE, t.y * TILE).setVisible(true);
+          } else {
+            this.hover.setVisible(false);
+          }
+        });
+
+        this.input.on('pointerdown', (p) => {
+          if (this.gameOver) {            // click sull'overlay = ricomincia
+            this.scene.restart();
+            return;
+          }
+
+          // modalita' piazzamento o rimozione attive
+          if (this.placing || this.removing) {
+            if (p.x >= PLAY_W) { this.cancelModes(); return; } // click sulla barra = annulla
+            const t = this.pointerToTile(p);
+            if (this.placing) {
+              if (t && this.validPlaceTile(this.placing, t)) this.placeObject(this.placing, t, this.modeSlot);
+              else this.cancelModes();
+            } else {
+              if (t && this.validRemoveTile(t)) this.removeObject(t);
+              else this.cancelModes();
+            }
+            return;
+          }
+
+          if (p.x >= PLAY_W) {            // barra: bottone rimuovi o slot inventario
+            if (this.removeBtnHit(p)) this.beginRemoval();
+            else this.handleInventoryClick(p);
+            return;
+          }
+
+          const target = this.pointerToTile(p);
+          if (!target || !isWalkable(target.x, target.y)) return;
+          this.goTo(target);
+        });
+      }
+
+      tileCenter(i) {
+        return i * TILE + TILE / 2;
+      }
+
+      pointerToTile(pointer) {
+        const x = Math.floor(pointer.x / TILE);
+        const y = Math.floor(pointer.y / TILE);
+        return inBounds(x, y) ? { x, y } : null;
+      }
+
+      // Sincronizza la tile corrente del personaggio con la sua posizione
+      // pixel attuale (utile quando si interrompe un movimento a meta').
+      syncTileFromSprite() {
+        this.player.x = Math.round((this.sprite.x - TILE / 2) / TILE);
+        this.player.y = Math.round((this.sprite.y - TILE / 2) / TILE);
+      }
+
+      // ferma il movimento del player e lo aggancia alla tile piu' vicina
+      haltPlayer() {
+        if (!this.activeTween) return;
+        this.activeTween.stop();
+        this.activeTween = null;
+        this.syncTileFromSprite();
+        this.sprite.setPosition(this.tileCenter(this.player.x), this.tileCenter(this.player.y));
+      }
+
+      goTo(target) {
+        this.haltPlayer(); // se gia' in movimento, riparte dalla tile piu' vicina
+        const path = findPath(this.player, target);
+        if (!path || path.length === 0) return;
+        this.moveAlong(path, 0);
+      }
+
+      moveAlong(path, index) {
+        if (index >= path.length) {
+          this.activeTween = null;
+          return;
+        }
+        const step = path[index];
+        const from = { x: this.player.x, y: this.player.y }; // tile lasciata
+        this.activeTween = this.tweens.add({
+          targets: this.sprite,
+          x: this.tileCenter(step.x),
+          y: this.tileCenter(step.y),
+          duration: MOVE_MS,
+          ease: 'Linear',
+          onComplete: () => {
+            this.player.x = step.x;
+            this.player.y = step.y;
+            if (this.isTileLethal(bkey(this.player))) { this.triggerGameOver(); return; } // buca/trappola
+            if (this.bleeding) {
+              this.dropBlood(from); // macchia dietro di se'
+              this.damage(1);       // -1 vita per ogni tile percorsa
+            }
+            this.checkCatch();
+            if (this.gameOver) return;
+            this.moveAlong(path, index + 1);
+          },
+        });
+      }
+
+      // -------------------------------------------------------------------
+      // Nemico
+      // -------------------------------------------------------------------
+      enemyStep() {
+        if (this.gameOver || this.enemyDead || (this.enemyTween && this.enemyTween.isPlaying())) return;
+
+        const dist = manhattan(this.enemy, this.player);
+        const onBlood = this.bloodIndex.has(bkey(this.enemy));
+        if (!onBlood) this.ignoreBlood = false; // sceso dalla scia: potra' riannusarla
+
+        // transizioni di stato
+        if (dist <= DETECT_DIST) {
+          this.setEnemyMode('chase');            // ti vede direttamente
+          this.enemy.loseCount = 0;
+        } else if (this.enemy.mode === 'chase') {
+          if (dist > LOSE_DIST) {
+            this.enemy.loseCount++;
+            if (this.enemy.loseCount >= LOSE_GRACE) this.losePlayer();
+          } else {
+            this.enemy.loseCount = 0;
+          }
+        } else if (onBlood && !this.ignoreBlood && !this.enemyPaused) {
+          this.setEnemyMode('track');            // ha trovato del sangue: segue la scia
+        }
+
+        // appena perso il player resta fermo (pausa); il rilevamento sopra
+        // resta comunque attivo, quindi se gli ritorni vicino riparte la caccia
+        if (this.enemyPaused) return;
+
+        // scelta della prossima tile
+        let next = null;
+        if (this.enemy.mode === 'chase') {
+          const path = findPath(this.enemy, this.player);
+          if (path && path.length > 0) next = path[0];
+        } else if (this.enemy.mode === 'track') {
+          next = this.trackStep();
+        } else {
+          next = this.patrolStep();
+        }
+
+        if (next) this.stepEnemyTo(next);
+      }
+
+      stepEnemyTo(tile) {
+        this.enemyTween = this.tweens.add({
+          targets: this.enemySprite,
+          x: this.tileCenter(tile.x),
+          y: this.tileCenter(tile.y),
+          duration: ENEMY_MOVE_MS - 60,
+          ease: 'Linear',
+          onComplete: () => {
+            this.enemy.x = tile.x;
+            this.enemy.y = tile.y;
+            this.enemyTween = null;
+            if (this.isTileLethal(bkey(this.enemy))) { this.killEnemy(); return; } // buca/trappola
+            this.checkCatch();
+          },
+        });
+      }
+
+      // costruisce il percorso di pattuglia concatenando i tratti tra i waypoint
+      buildPatrolPath() {
+        const route = [{ x: PATROL[0].x, y: PATROL[0].y }];
+        for (let i = 1; i < PATROL.length; i++) {
+          const seg = findPath(PATROL[i - 1], PATROL[i]) || [];
+          for (const t of seg) route.push(t);
+        }
+        return route;
+      }
+
+      // un passo di pattuglia: avanti e indietro sul percorso fisso
+      patrolStep() {
+        const route = this.patrolPath;
+        if (!route || route.length < 2) return null;
+
+        const idx = this.patrolKeyToIdx.get(bkey(this.enemy));
+        if (idx === undefined) {
+          // fuori dal percorso (es. dopo un inseguimento): rientra dal punto piu' vicino
+          const target = this.nearestPatrolTile();
+          const path = findPath(this.enemy, target);
+          return (path && path.length > 0) ? path[0] : null;
+        }
+
+        // inverte la direzione agli estremi del percorso
+        if (idx + this.patrolDir < 0 || idx + this.patrolDir >= route.length) {
+          this.patrolDir = -this.patrolDir;
+        }
+        return route[idx + this.patrolDir];
+      }
+
+      // la tile del percorso di pattuglia piu' vicina al nemico
+      nearestPatrolTile() {
+        let best = this.patrolPath[0], bestD = Infinity;
+        for (const t of this.patrolPath) {
+          const d = manhattan(this.enemy, t);
+          if (d < bestD) { bestD = d; best = t; }
+        }
+        return best;
+      }
+
+      setEnemyMode(mode) {
+        if (this.enemy.mode === mode) return;
+        this.enemy.mode = mode;
+        const c = mode === 'chase' ? COLOR.chasing
+                : mode === 'track' ? COLOR.tracking
+                : COLOR.enemy;
+        this.enemySprite.setFillStyle(c);
+        if (mode === 'chase' || mode === 'track') {
+          // entrando in caccia/inseguimento annulla l'eventuale pausa
+          this.enemyPaused = false;
+          this.enemySprite.setAlpha(1);
+          // piccolo "scatto" visivo
+          this.tweens.add({ targets: this.enemySprite, scale: 1.3, duration: 120, yoyo: true });
+        }
+      }
+
+      // Segue la scia di sangue verso le macchie piu' recenti (= verso il player).
+      trackStep() {
+        if (!this.hasBlood()) { this.losePlayer(); return null; }
+
+        // se e' su una macchia, avanza verso la macchia adiacente piu' recente
+        if (this.bloodIndex.has(bkey(this.enemy))) {
+          const curIdx = this.bloodIndex.get(bkey(this.enemy));
+          let best = null, bestIdx = curIdx;
+          for (const n of this.neighbors(this.enemy)) {
+            const idx = this.bloodIndex.get(bkey(n));
+            if (idx !== undefined && idx > bestIdx) { best = n; bestIdx = idx; }
+          }
+          if (best) return best;
+        }
+
+        // altrimenti punta alla macchia piu' fresca (la piu' vicina al player)
+        const fresh = this.bloodOrder[this.bloodOrder.length - 1];
+        if (this.enemy.x === fresh.x && this.enemy.y === fresh.y) {
+          this.losePlayer();   // fine della scia, player non trovato: scia fredda
+          return null;
+        }
+        const path = findPath(this.enemy, fresh);
+        if (path && path.length > 0) return path[0];
+        this.losePlayer();
+        return null;
+      }
+
+      neighbors(t) {
+        const out = [];
+        const cand = [
+          { x: t.x + 1, y: t.y }, { x: t.x - 1, y: t.y },
+          { x: t.x, y: t.y + 1 }, { x: t.x, y: t.y - 1 },
+        ];
+        for (const c of cand) if (isWalkable(c.x, c.y)) out.push(c);
+        return out;
+      }
+
+      hasBlood() { return this.bloodOrder.length > 0; }
+
+      // -------------------------------------------------------------------
+      // Oggetti del mondo (piazzamento / rimozione / letalita') - modulare
+      // -------------------------------------------------------------------
+      objectsAt(t) { return this.tileObjects.get(bkey(t)); }
+      tileHas(t, type) { const o = this.objectsAt(t); return !!o && o.some((x) => x.type === type); }
+      hasObjects(t) { const o = this.objectsAt(t); return !!o && o.length > 0; }
+
+      // la tile e' letale se contiene un oggetto letale non neutralizzato da un
+      // altro oggetto presente (es. una buca coperta da un ponte non e' letale)
+      isTileLethal(key) {
+        const objs = this.tileObjects.get(key);
+        if (!objs || !objs.length) return false;
+        const present = new Set(objs.map((o) => o.type));
+        return objs.some((o) => {
+          const d = TILE_OBJECTS[o.type];
+          return d.lethal && !d.neutralizedBy.some((t) => present.has(t));
+        });
+      }
+
+      // si puo' piazzare objType sulla tile adiacente t?
+      validPlaceTile(objType, t) {
+        if (manhattan(this.player, t) !== 1 || !isWalkable(t.x, t.y)) return false;
+        const def = TILE_OBJECTS[objType];
+        if (def.needsBelow) return this.tileHas(t, def.needsBelow) && !this.tileHas(t, objType);
+        return !this.hasObjects(t); // tile libera da oggetti
+      }
+
+      // si puo' rimuovere qualcosa dalla tile adiacente t?
+      validRemoveTile(t) {
+        if (manhattan(this.player, t) !== 1) return false;
+        const objs = this.objectsAt(t);
+        return !!objs && objs.some((o) => TILE_OBJECTS[o.type].removable);
+      }
+
+      // entra in modalita' piazzamento per objType ed evidenzia le tile valide
+      beginPlacement(slot, objType) {
+        this.cancelModes();
+        this.haltPlayer(); // il piazzamento e' relativo alla tile attuale del player
+        this.placing = objType;
+        this.modeSlot = slot;
+        this.highlightTiles((t) => this.validPlaceTile(objType, t), 0xffeb3b);
+      }
+
+      // attiva/disattiva la modalita' rimozione
+      beginRemoval() {
+        if (this.removing) { this.cancelModes(); return; }
+        this.cancelModes();
+        this.haltPlayer();
+        this.removing = true;
+        this.highlightTiles((t) => this.validRemoveTile(t), 0xff7043);
+      }
+
+      highlightTiles(predicate, color) {
+        this.modeHighlights = [];
+        for (const n of this.neighbors(this.player)) {
+          if (!predicate(n)) continue;
+          const hl = this.add.rectangle(n.x * TILE, n.y * TILE, TILE, TILE, color, 0.5)
+            .setOrigin(0, 0).setDepth(2);
+          this.modeHighlights.push(hl);
+        }
+      }
+
+      cancelModes() {
+        this.placing = null;
+        this.removing = false;
+        this.modeSlot = -1;
+        if (this.modeHighlights) this.modeHighlights.forEach((h) => h.destroy());
+        this.modeHighlights = [];
+      }
+
+      placeObject(objType, tile, slot) {
+        const def = TILE_OBJECTS[objType];
+        const sprite = this.add.text(this.tileCenter(tile.x), this.tileCenter(tile.y), def.icon, {
+          fontSize: Math.round(TILE * 0.55) + 'px',
+        }).setOrigin(0.5).setDepth(1.5);
+        const key = bkey(tile);
+        if (!this.tileObjects.has(key)) this.tileObjects.set(key, []);
+        this.tileObjects.get(key).push({ type: objType, sprite });
+        this.consumeSlot(slot);
+        this.cancelModes();
+        // se la tile e' diventata letale e c'e' sopra il nemico, scatta subito
+        if (this.isTileLethal(key) && !this.enemyDead && this.enemy.x === tile.x && this.enemy.y === tile.y) {
+          this.killEnemy();
+        }
+      }
+
+      // rimuove l'oggetto piu' in alto (ultimo posato) che sia removable
+      removeObject(tile) {
+        const key = bkey(tile);
+        const objs = this.tileObjects.get(key);
+        if (!objs || !objs.length) return;
+        for (let i = objs.length - 1; i >= 0; i--) {
+          if (TILE_OBJECTS[objs[i].type].removable) {
+            objs.splice(i, 1)[0].sprite.destroy();
+            break;
+          }
+        }
+        if (!objs.length) this.tileObjects.delete(key);
+        this.cancelModes();
+        // togliere un ponte puo' riesporre la buca: se il nemico e' li', cade
+        if (this.isTileLethal(key) && !this.enemyDead && this.enemy.x === tile.x && this.enemy.y === tile.y) {
+          this.killEnemy();
+        }
+      }
+
+      // il nemico muore (calpestata una trappola)
+      killEnemy() {
+        if (this.enemyDead) return;
+        this.enemyDead = true;
+        if (this.enemyTimer) this.enemyTimer.remove();
+        if (this.enemyTween) { this.enemyTween.stop(); this.enemyTween = null; }
+        this.tweens.add({
+          targets: this.enemySprite, alpha: 0, scale: 0.3, duration: 250,
+          onComplete: () => this.enemySprite.setVisible(false),
+        });
+        this.monstersAlive--;
+        if (this.monstersAlive <= 0) this.triggerWin();
+      }
+
+      // Ha perso il player: torna a pattugliare, ma prima si ferma 3 secondi.
+      // Azzera il vecchio percorso cosi' alla ripresa ne calcola uno nuovo
+      // dalla posizione ATTUALE (niente salti al punto di partenza).
+      losePlayer() {
+        this.setEnemyMode('wander');
+        this.ignoreBlood = true;   // non riannusare subito la stessa scia fredda
+        this.enemyPaused = true;
+        this.enemySprite.setAlpha(0.55);   // feedback: nemico "confuso" e fermo
+        if (this.enemyPauseTimer) this.enemyPauseTimer.remove();
+        this.enemyPauseTimer = this.time.delayedCall(3000, () => {
+          if (this.gameOver) return;
+          this.enemyPaused = false;
+          this.enemySprite.setAlpha(1);
+        });
+      }
+
+      checkCatch() {
+        if (this.gameOver || this.enemyDead) return;
+        if (this.enemy.x === this.player.x && this.enemy.y === this.player.y) {
+          this.triggerGameOver();
+        }
+      }
+
+      triggerGameOver() {
+        this.gameOver = true;
+        if (this.activeTween) this.activeTween.stop();
+        if (this.enemyTween) this.enemyTween.stop();
+        if (this.enemyTimer) this.enemyTimer.remove();
+        this.hover.setVisible(false);
+
+        const w = GAME_W, h = GAME_H;
+        this.add.rectangle(0, 0, w, h, 0x000000, 0.6).setOrigin(0, 0).setDepth(20);
+        this.add.text(w / 2, h / 2 - 18, 'GAME OVER', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '46px', color: '#ffffff', fontStyle: 'bold',
+        }).setOrigin(0.5).setDepth(20);
+        this.add.text(w / 2, h / 2 + 28, 'clicca per ricominciare', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '18px', color: '#e0e0e0',
+        }).setOrigin(0.5).setDepth(20);
+      }
+
+      // tutti i mostri morti: vittoria
+      triggerWin() {
+        if (this.gameOver) return;
+        this.gameOver = true;            // congela il gioco e abilita il click per ricominciare
+        if (this.activeTween) this.activeTween.stop();
+        if (this.enemyTimer) this.enemyTimer.remove();
+        this.hover.setVisible(false);
+
+        const w = GAME_W, h = GAME_H;
+        this.add.rectangle(0, 0, w, h, 0x06210f, 0.62).setOrigin(0, 0).setDepth(20);
+        this.add.text(w / 2, h / 2 - 18, 'HAI VINTO!', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '46px', color: '#69f0ae', fontStyle: 'bold',
+        }).setOrigin(0.5).setDepth(20);
+        this.add.text(w / 2, h / 2 + 28, 'clicca per ricominciare', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '18px', color: '#e0e0e0',
+        }).setOrigin(0.5).setDepth(20);
+      }
+
+      // -------------------------------------------------------------------
+      // Inventario (barra verticale a destra, max 3 oggetti)
+      // -------------------------------------------------------------------
+      buildInventory() {
+        this.bleeding = false;
+        this.inventory = LOADOUT.slice(); // array di tipi-strumento (TOOLS) o null
+
+        // pannello + bordo + titolo
+        this.add.rectangle(PLAY_W, 0, PANEL_W, PLAY_H, COLOR.panel).setOrigin(0, 0);
+        this.add.rectangle(PLAY_W, 0, 2, PLAY_H, 0x000000, 0.35).setOrigin(0, 0);
+        this.add.text(PLAY_W + PANEL_W / 2, 22, 'ZAINO', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '13px', color: '#90a4ae', fontStyle: 'bold',
+        }).setOrigin(0.5);
+
+        // slot + icone (icona presa dal registro TOOLS)
+        this.slotIcons = [];
+        for (let i = 0; i < INV_MAX; i++) {
+          const r = this.slotRect(i);
+          this.add.rectangle(r.x, r.y, r.w, r.h, COLOR.slot)
+            .setOrigin(0, 0).setStrokeStyle(2, COLOR.slotEdge);
+          const type = this.inventory[i];
+          const icon = this.add.text(r.x + r.w / 2, r.y + r.h / 2, type ? TOOLS[type].icon : '', {
+            fontSize: Math.round(r.h * 0.5) + 'px',
+          }).setOrigin(0.5).setVisible(!!type);
+          this.slotIcons.push(icon);
+        }
+
+        // bottone "rimuovi" sotto gli slot (toglie un oggetto da una tile adiacente)
+        const last = this.slotRect(INV_MAX - 1);
+        const bw = last.w, bh = 40, bx = last.x, by = last.y + last.h + 16;
+        this.removeBtn = { x: bx, y: by, w: bw, h: bh };
+        this.add.rectangle(bx, by, bw, bh, COLOR.slot).setOrigin(0, 0).setStrokeStyle(2, COLOR.slotEdge);
+        this.add.text(bx + bw / 2, by + bh / 2, '🗑️', { fontSize: '22px' }).setOrigin(0.5);
+      }
+
+      removeBtnHit(p) {
+        const b = this.removeBtn;
+        return !!b && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+      }
+
+      // geometria dello slot i-esimo (riquadro nel pannello)
+      slotRect(i) {
+        const size = 72, gap = 18;
+        const totalH = INV_MAX * size + (INV_MAX - 1) * gap;
+        const startY = (PLAY_H - totalH) / 2;
+        return {
+          x: PLAY_W + (PANEL_W - size) / 2,
+          y: startY + i * (size + gap),
+          w: size,
+          h: size,
+        };
+      }
+
+      // indice dello slot sotto il puntatore, o -1
+      slotAt(p) {
+        for (let i = 0; i < INV_MAX; i++) {
+          const r = this.slotRect(i);
+          if (p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h) return i;
+        }
+        return -1;
+      }
+
+      handleInventoryClick(p) {
+        const i = this.slotAt(p);
+        if (i >= 0) this.useItem(i);
+      }
+
+      // usa l'oggetto nello slot i. Tutti gli oggetti sono MONOUSO:
+      // applica l'effetto e poi svuota lo slot.
+      useItem(i) {
+        const type = this.inventory[i];
+        if (!type) return;
+        const tool = TOOLS[type];
+
+        if (tool.places) { this.beginPlacement(i, tool.places); return; } // consuma al piazzamento
+        if (tool.effect === 'bleed') this.startBleeding();
+        else if (tool.effect === 'unbleed') this.stopBleeding();
+
+        this.consumeSlot(i);
+      }
+
+      // svuota lo slot con una piccola animazione
+      consumeSlot(i) {
+        this.inventory[i] = null;
+        const icon = this.slotIcons[i];
+        this.tweens.add({
+          targets: icon, scale: 1.3, alpha: 0, duration: 160,
+          onComplete: () => { icon.setVisible(false).setScale(1).setAlpha(1); },
+        });
+      }
+
+      // Coltello: inizia l'emorragia (macchie di sangue + -1 vita per tile).
+      startBleeding() {
+        if (this.bleeding) return;
+        this.bleeding = true;
+        this.sprite.setStrokeStyle(4, 0xb71c1c); // bordo rosso = stai sanguinando
+      }
+
+      // Benda: ferma l'emorragia.
+      stopBleeding() {
+        if (!this.bleeding) return;
+        this.bleeding = false;
+        this.sprite.setStrokeStyle(); // rimuove il bordo
+      }
+
+      // lascia una macchia di sangue sulla tile indicata e la registra nella scia
+      dropBlood(tile) {
+        const cx = this.tileCenter(tile.x), cy = this.tileCenter(tile.y);
+        this.add.circle(cx, cy, TILE * 0.16, 0x8a0303, 0.85).setDepth(1);
+        this.add.circle(cx + TILE * 0.12, cy - TILE * 0.08, TILE * 0.07, 0x8a0303, 0.7).setDepth(1);
+        this.bloodOrder.push({ x: tile.x, y: tile.y });
+        this.bloodIndex.set(bkey(tile), this.bloodOrder.length - 1);
+      }
+
+      // -------------------------------------------------------------------
+      // Barra della vita (15 punti, striscia in basso)
+      // -------------------------------------------------------------------
+      buildHealthBar() {
+        this.health = MAX_HP;
+
+        // sfondo della striscia
+        this.add.rectangle(0, PLAY_H, GAME_W, HUD_H, COLOR.hud).setOrigin(0, 0);
+        this.add.rectangle(0, PLAY_H, GAME_W, 2, 0x000000, 0.35).setOrigin(0, 0);
+        this.add.text(12, PLAY_H + HUD_H / 2, 'VITA', {
+          fontFamily: 'system-ui, sans-serif', fontSize: '13px', color: '#90a4ae', fontStyle: 'bold',
+        }).setOrigin(0, 0.5);
+
+        // 15 punti vita allineati a destra dell'etichetta
+        const left = 60, right = GAME_W - 12, gap = 4;
+        const pipW = (right - left - gap * (MAX_HP - 1)) / MAX_HP;
+        const pipH = HUD_H * 0.4;
+        const cy = PLAY_H + HUD_H / 2;
+        this.healthPips = [];
+        for (let i = 0; i < MAX_HP; i++) {
+          const x = left + i * (pipW + gap);
+          const pip = this.add.rectangle(x, cy - pipH / 2, pipW, pipH, COLOR.hpFull).setOrigin(0, 0);
+          this.healthPips.push(pip);
+        }
+      }
+
+      // aggiorna i colori dei punti in base alla vita attuale
+      updateHealthBar() {
+        for (let i = 0; i < MAX_HP; i++) {
+          this.healthPips[i].setFillStyle(i < this.health ? COLOR.hpFull : COLOR.hpEmpty);
+        }
+      }
+
+      // toglie n punti vita; a 0 e' game over
+      damage(n = 1) {
+        if (this.gameOver) return;
+        this.health = Math.max(0, this.health - n);
+        this.updateHealthBar();
+        if (this.health === 0) this.triggerGameOver();
+      }
+    }
+
+    // ---------------------------------------------------------------------
+    // Avvio del gioco
+    // ---------------------------------------------------------------------
+    new Phaser.Game({
+      type: Phaser.AUTO,
+      parent: 'game',
+      width: GAME_W,
+      height: GAME_H,
+      backgroundColor: '#263238',
+      scale: {
+        mode: Phaser.Scale.FIT,
+        autoCenter: Phaser.Scale.CENTER_BOTH,
+      },
+      scene: [MainScene],
+    });
+  </script>
+</body>
+</html>
